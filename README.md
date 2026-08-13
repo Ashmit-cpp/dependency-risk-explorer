@@ -160,14 +160,6 @@ For deployment, use a Node.js-compatible host that allows outbound HTTPS access 
 
 The original uploaded JSON is discarded after processing. Scan metadata and the normalized graph remain until the user chooses **Delete scan**. A production deployment should periodically delete scans older than its documented retention period.
 
-## Screenshots
-
-| Upload a lockfile | Dependency report |
-| --- | --- |
-| ![Dependency Risk upload](docs/screenshots/home.png) | ![Dependency Risk report](docs/screenshots/vulnerabilities.png) |
-
-![Explainable dependency and vulnerability path](docs/screenshots/explorer.png)
-
 ## Trade-offs
 
 - npm package-lock versions 2 and 3 only; no yarn, pnpm, Bun, or lockfile v1 support.
