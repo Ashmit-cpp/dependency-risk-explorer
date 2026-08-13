@@ -1,5 +1,5 @@
 {
-  "name": "dependency-risk-explorer",
+  "name": "dependency-risk",
   "version": "1.0.0",
   "private": true,
   "engines": {
@@ -11,8 +11,8 @@
     "start": "next start",
     "lint": "eslint .",
     "test": "tsx --test tests/*.test.ts",
-    "import": "tsx scripts/import.ts",
-    "seed": "npm run import",
+    "seed": "tsx scripts/seed.ts",
+    "migrate:analysis": "tsx scripts/migrate-analysis.ts",
     "verify": "tsx scripts/verify.ts"
   },
   "dependencies": {

@@ -1,11 +1,49 @@
+export type DirectType = "production" | "development" | "optional";
+export type DependencyType = "dependency" | "optional" | "peer";
+export type LookupStatus = "complete" | "partial" | "failed";
 export type Severity = "LOW" | "MODERATE" | "MEDIUM" | "HIGH" | "CRITICAL";
 
-export interface PackageVersion {
+export interface ProjectScan {
   id: string;
-  ecosystem: "npm";
+  projectName: string;
+  createdAt: string;
+  lockfileVersion: 2 | 3;
+  vulnerabilityLookupStatus: LookupStatus;
+  analysisVersion?: 2;
+}
+
+export interface InstalledPackage {
+  id: string;
+  scanId: string;
   name: string;
   version: string;
-  isRoot: boolean;
+  packagePath: string;
+  direct: boolean;
+  directType?: DirectType;
+  depth: number;
+}
+
+export interface DependencyRelationship {
+  sourceId: string;
+  targetId: string;
+  requirement: string;
+  type: DependencyType;
+}
+
+export interface RootDependencyRelationship {
+  targetId: string;
+  type: DirectType;
+  transitivePackages: number;
+  vulnerablePackages: number;
+  uniqueVulnerabilities: number;
+  maxDepth: number;
+}
+
+export interface CanonicalPathRelationship {
+  sourceId: string;
+  targetId: string;
+  requirement: string;
+  type: DependencyType;
 }
 
 export interface Vulnerability {
@@ -16,66 +54,72 @@ export interface Vulnerability {
   severity?: Severity;
 }
 
-export interface DependencyRelationship {
-  sourceId: string;
-  targetId: string;
-  requirement: string;
-}
-
 export interface AffectedRelationship {
-  packageVersionId: string;
+  packageId: string;
   vulnerabilityId: string;
 }
 
-export interface DependencyRiskGraph {
-  packages: PackageVersion[];
-  vulnerabilities: Vulnerability[];
+export interface ScanGraph {
+  scan: ProjectScan;
+  packages: InstalledPackage[];
+  rootDependencies: RootDependencyRelationship[];
   dependencies: DependencyRelationship[];
+  canonicalPaths: CanonicalPathRelationship[];
+  vulnerabilities: Vulnerability[];
   affectedBy: AffectedRelationship[];
 }
 
-export interface RootPackage extends PackageVersion {
-  dependencyCount?: number;
-  vulnerabilityCount?: number;
-}
-
-export interface RootSummary {
-  root: PackageVersion;
-  totalDependencies: number;
+export interface ScanSummary {
+  scan: ProjectScan;
+  installedPackages: number;
   directDependencies: number;
   transitiveDependencies: number;
-  vulnerablePackages: number;
-  reachableVulnerabilities: number;
+  vulnerablePackageInstances: number;
+  uniqueVulnerabilities: number;
+  highSeverityVulnerabilities: number;
 }
 
-export interface DependencyListItem extends PackageVersion {
-  depth: number;
-  direct: boolean;
-  vulnerabilityCount: number;
-}
-
-export interface ExposureItem {
+export interface VulnerablePackageItem {
+  package: InstalledPackage;
   vulnerability: Vulnerability;
-  affectedPackage: PackageVersion;
   depth: number;
 }
 
-export interface DependencyPathStep extends PackageVersion {
+export interface DirectDependencyImpact {
+  package: InstalledPackage;
+  transitivePackages: number;
+  vulnerablePackages: number;
+  uniqueVulnerabilities: number;
+  maxDepth: number;
+}
+
+export interface DuplicatePackageGroup {
+  name: string;
+  versions: string[];
+  instances: number;
+}
+
+export interface DependencyPathStep {
+  id: string;
+  name: string;
+  version: string;
+  packagePath: string;
+  direct: boolean;
+  directType?: DirectType;
   requirement?: string;
+  relationshipType?: DependencyType | DirectType;
 }
 
 export interface DependencyPath {
+  projectName: string;
   steps: DependencyPathStep[];
+  vulnerability?: Vulnerability;
 }
 
-export interface VulnerabilityIndexItem extends Vulnerability {
-  affectedPackages: number;
-  reachableRoots: Array<Pick<PackageVersion, "id" | "name" | "version">>;
-}
-
-export interface GraphCounts {
-  packageVersions: number;
+export interface ScanCounts {
+  installedPackages: number;
+  dependencyEdges: number;
+  uniquePackageVersions: number;
   vulnerabilities: number;
-  dependsOn: number;
-  affectedBy: number;
+  affectedPackageInstances: number;
 }

@@ -11,6 +11,23 @@ export class DatabaseUnavailableError extends Error {
   }
 }
 
+export class GraphQueryError extends Error {
+  constructor() {
+    super("The graph query could not be completed.");
+    this.name = "GraphQueryError";
+  }
+}
+
+function graphError(error: unknown): DatabaseUnavailableError | GraphQueryError {
+  if (error instanceof DatabaseUnavailableError || error instanceof GraphQueryError) return error;
+  const details = error && typeof error === "object"
+    ? `${"code" in error ? String(error.code) : ""} ${"message" in error ? String(error.message) : ""}`
+    : String(error);
+  return /ServiceUnavailable|SessionExpired|ECONNRESET|ECONNREFUSED|Failed to connect|Connection acquisition timed out/i.test(details)
+    ? new DatabaseUnavailableError()
+    : new GraphQueryError();
+}
+
 function getDriver(): Driver {
   if (cache.__dependencyRiskDriver) return cache.__dependencyRiskDriver;
 
@@ -33,9 +50,12 @@ export async function executeRead<T extends RecordShape = RecordShape>(
 ): Promise<QueryResult<T>> {
   const session = getDriver().session({ defaultAccessMode: neo4j.session.READ });
   try {
-    return await session.run<T>(cypher, parameters);
-  } catch {
-    throw new DatabaseUnavailableError();
+    return await session.executeRead(
+      (transaction) => transaction.run<T>(cypher, parameters),
+      { timeout: 10_000 },
+    );
+  } catch (error) {
+    throw graphError(error);
   } finally {
     await session.close();
   }
@@ -47,7 +67,9 @@ export async function executeWrite(
 ): Promise<void> {
   const session = getDriver().session({ defaultAccessMode: neo4j.session.WRITE });
   try {
-    await session.run(cypher, parameters);
+    await session.executeWrite((transaction) => transaction.run(cypher, parameters), { timeout: 30_000 });
+  } catch (error) {
+    throw graphError(error);
   } finally {
     await session.close();
   }
@@ -58,7 +80,9 @@ export async function executeWriteTransaction<T>(
 ): Promise<T> {
   const session = getDriver().session({ defaultAccessMode: neo4j.session.WRITE });
   try {
-    return await session.executeWrite(work);
+    return await session.executeWrite(work, { timeout: 30_000 });
+  } catch (error) {
+    throw graphError(error);
   } finally {
     await session.close();
   }
@@ -77,9 +101,10 @@ export function toNative(value: unknown): unknown {
 }
 
 export function safeDatabaseMessage(error: unknown): string {
-  return error instanceof DatabaseUnavailableError
-    ? "Dependency Risk Explorer could not reach CognoDB. Check the server credentials and try again."
-    : "The graph query could not be completed.";
+  if (error instanceof DatabaseUnavailableError) {
+    return "Dependency Risk could not reach CognoDB. Check the server credentials and try again.";
+  }
+  return "The dependency report query could not be completed. Try again or check the server logs.";
 }
 
 export async function closeDriver(): Promise<void> {

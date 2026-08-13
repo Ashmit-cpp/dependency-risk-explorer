@@ -1,142 +1,114 @@
-# Dependency Risk Explorer
+# Dependency Risk
 
-Dependency Risk Explorer imports real resolved npm dependency graphs from [deps.dev](https://deps.dev), augments exact package versions with known vulnerabilities from [OSV.dev](https://osv.dev), and stores the resulting relationship graph in CognoDB. The application then uses bounded CognoDB traversals to explain transitive dependency and vulnerability paths.
+Dependency Risk turns an npm `package-lock.json` into an explainable dependency-risk report. A user supplies the exact installed tree; the application reconstructs npm's installed package relationships, checks exact versions against [OSV.dev](https://osv.dev), writes an isolated graph to CognoDB, and uses bounded graph traversals to explain where vulnerable packages came from.
 
-The core question is deliberately narrow: **what does this exact npm package version depend on, and which known vulnerabilities are reachable through that dependency tree?**
+## Why package-lock.json?
 
-## Data sources
-
-- **deps.dev stable v3 API** supplies the resolved dependency graph for each configured npm package version. The importer preserves the returned nodes, exact `fromNode → toNode` edges, and declared dependency requirements. It does not infer edges from node co-occurrence.
-- **OSV.dev REST API** supplies vulnerability matches for exact npm name/version pairs through `POST /v1/querybatch`. The importer fetches each matched vulnerability record once and stores its ID, summary, timestamps, and an OSV-provided qualitative severity when available.
-
-The web application does not proxy these APIs at page load. Public data is fetched at import time and every displayed analysis is read from CognoDB.
-
-## Data ingestion
+`package.json` describes direct dependency intent and version ranges. It does not tell us which versions npm actually installed, where duplicated versions live, or which packages were hoisted. npm lockfile versions 2 and 3 expose this information through the `packages` object, making instance-level analysis possible.
 
 ```text
-deps.dev + OSV.dev
-        ↓
-normalization
-        ↓
-     CognoDB
+package-lock.json
+      ↓
+parse + resolve installed paths
+      ↓
+cycle-safe BFS analysis in memory
+      ↓
+exact package/version checks in OSV
+      ↓
+write graph + calculated metadata to CognoDB
+      ↓
+indexed report lookups
 ```
 
-The source-data boundary is intentionally visible:
-
-- `lib/sources/deps-dev.ts` retrieves and validates resolved dependency graphs.
-- `lib/sources/osv.ts` batch-queries exact package versions and retrieves advisory details.
-- `lib/dependency-risk/normalize.ts` converts external records into the small domain model.
-- `scripts/import.ts` replaces the modeled CognoDB snapshot atomically.
-- `lib/cognodb/queries.ts` contains the bounded, parameterized traversals used by the UI.
-
-The configured roots are:
-
-| Package | Exact version |
-| --- | --- |
-| `express` | `4.18.2` |
-| `serve` | `14.2.0` |
-| `webpack` | `5.88.2` |
-| `vite` | `4.4.9` |
-
-The importer is repeatable. Two consecutive verified runs produced the same committed counts:
-
-| Graph element | Count |
-| --- | ---: |
-| `PackageVersion` nodes | 255 |
-| `Vulnerability` nodes | 39 |
-| `DEPENDS_ON` relationships | 366 |
-| `AFFECTED_BY` relationships | 40 |
-
-OSV is continuously updated, so later imports may legitimately change these counts.
+The browser never connects to CognoDB. Upload processing, OSV requests, credentials, and graph writes remain on the Next.js server. Raw lockfiles are not stored.
 
 ## Graph model
 
 ```mermaid
 graph LR
-  A["PackageVersion<br/>id, ecosystem, name, version, isRoot"] -->|"DEPENDS_ON<br/>requirement"| B["PackageVersion"]
-  B -->|DEPENDS_ON| C["PackageVersion"]
-  C -->|AFFECTED_BY| V["Vulnerability<br/>id, summary, published, modified, severity?"]
+  S[ProjectScan] -->|HAS_PACKAGE| A[InstalledPackage]
+  S -->|ROOT_DEPENDENCY| A
+  A -->|DEPENDS_ON| B[InstalledPackage]
+  B -->|DEPENDS_ON| C[InstalledPackage]
+  A -.->|PATH_DEPENDS_ON| B
+  B -.->|PATH_DEPENDS_ON| C
+  C -->|AFFECTED_BY| V[Vulnerability]
 ```
 
-Package versions are modeled instead of package names because dependencies and vulnerability exposure are version-specific. `foo@1.0.0` and `foo@2.0.0` can resolve to different graphs and have different known vulnerabilities. IDs use the stable form `npm:<name>@<version>`.
+- `ProjectScan` isolates each upload with an ID, timestamp, lockfile version, OSV lookup status, and analysis version.
+- `InstalledPackage` represents one installed location. Its ID combines the scan ID and `packagePath`; two copies of the same name/version remain separate instances. Its minimum project depth is calculated during ingestion.
+- `Vulnerability` stores OSV advisory fields. Advisory nodes may be shared, while all report queries enter through the selected scan.
+- `DEPENDS_ON` preserves the complete graph and stores the declared requirement and dependency kind. `ROOT_DEPENDENCY` stores production, development, or optional classification plus calculated reachability, vulnerability, and maximum-depth metrics.
+- `PATH_DEPENDS_ON` stores one deterministic shortest-parent edge per package. These edges form an acyclic explanation tree and are used only for a selected package's “Why is this package here?” path.
 
-## Why a graph database?
+Metadata and report aggregates could live comfortably in PostgreSQL. CognoDB keeps the normalized dependency relationships natural to inspect and supports the bounded explanation path directly. Broad report analysis is deliberately performed in memory at ingestion rather than repeatedly traversing the database; this improves predictability while preserving the complete graph for future, explicitly scoped uses.
 
-Simple package and vulnerability lookups could absolutely live in PostgreSQL. The value of CognoDB here is in variable-depth questions such as “Why is package X present?” and “Which vulnerabilities are reachable from this root through an unknown number of dependency levels?”
+## Upload-time dependency analysis
 
-A relational implementation is possible, but these operations increasingly require recursive CTEs or repeated self-joins as traversal depth changes. In the graph model, dependency edges are first-class relationships and the query mirrors the problem. This project does not claim that a graph database is always faster or that a relational database cannot solve it.
+After resolution, one queue processes `(direct root, installed package)` states. Each pair is visited at most once, so shared subgraphs contribute to every relevant direct dependency while cycles terminate without enumerating paths. Sorted roots and edges make tie-breaking deterministic.
 
-## Interesting queries
+The analysis calculates minimum project depth, one shortest parent, distinct reachability per direct dependency, transitive footprint, and maximum depth. OSV matches are then combined with those reachability sets to calculate vulnerable instances and unique vulnerabilities per direct dependency. The report reads these stored values; it never runs a variable-length traversal over the complete `DEPENDS_ON` graph.
 
-All request values are Cypher parameters. Traversals are capped at eight dependency hops and use no APOC or Graph Data Science procedures.
+## Lockfile parsing and npm resolution
 
-### Reachable dependencies and minimum depth
+The parser accepts npm lockfile versions 2 and 3 and treats `packages` as the source of installed locations. Each `node_modules/...` entry becomes one installed package instance. Workspace link entries use their resolved package metadata while retaining the installed link path.
+
+For each declared dependency, the resolver checks:
+
+1. the requesting package's own `node_modules` directory;
+2. each ancestor package's `node_modules` directory;
+3. the project root `node_modules` directory.
+
+This models nested installs and hoisting without connecting packages merely because their names match. Required unresolved dependencies fail the scan; absent optional and peer dependencies are skipped. Root production, development, and optional dependencies come only from the root lockfile metadata.
+
+## OSV enrichment
+
+Installed instances are deduplicated by npm package name plus exact version before calling OSV's batch endpoint. Each advisory is fetched once and connected to every matching instance. Requests have timeouts, one retry, and bounded concurrency.
+
+The scan records whether lookup was complete, partial, or failed. A failed lookup is never presented as “zero vulnerabilities.” Qualitative severity is shown only when OSV supplies a recognized value; otherwise the report says “Severity unavailable.”
+
+## Interesting CognoDB queries
+
+All request values are Cypher parameters, all traversals are scoped by `scanId`, and dependency traversals stop at 20 package levels. The application uses no APOC or Graph Data Science procedures.
+
+### Explain an installed package
 
 ```cypher
-MATCH (root:PackageVersion {id: $rootPackageId, isRoot: true})
-MATCH path=(root)-[:DEPENDS_ON*1..8]->(dependency:PackageVersion)
-WITH dependency, min(length(path)) AS depth
-RETURN dependency, depth
-ORDER BY depth, toLower(dependency.name)
-LIMIT $limit
-```
-
-### Why is this dependency here?
-
-```cypher
-MATCH path=(root:PackageVersion {id: $rootPackageId, isRoot: true})
-  -[:DEPENDS_ON*1..8]->
-  (target:PackageVersion {id: $targetPackageId})
+MATCH path=(scan:ProjectScan {id: $scanId})-[:ROOT_DEPENDENCY]
+  ->(direct:InstalledPackage)-[:PATH_DEPENDS_ON*0..19]
+  ->(target:InstalledPackage {id: $targetPackageId, scanId: $scanId})
 WITH path ORDER BY length(path) ASC LIMIT 1
 RETURN nodes(path), relationships(path)
 ```
 
-The application describes this as the smallest returned bounded path, not as a native shortest-path function.
-
 ### Vulnerability exposure
 
 ```cypher
-MATCH (root:PackageVersion {id: $rootPackageId, isRoot: true})
-MATCH path=(root)-[:DEPENDS_ON*1..8]->(dependency:PackageVersion),
-  (dependency)-[:AFFECTED_BY]->(vulnerability:Vulnerability)
-RETURN vulnerability, dependency, min(length(path)) AS depth
+MATCH (scan:ProjectScan {id: $scanId})-[:HAS_PACKAGE]
+  ->(package:InstalledPackage)-[:AFFECTED_BY]->(vulnerability:Vulnerability)
+RETURN package, vulnerability
 ```
 
-A verified real multi-hop result is:
+### Direct dependency impact
 
-```text
-serve@14.2.0
-  → compression@1.7.4
-  → on-headers@1.0.2
-  → GHSA-76c9-3jph-rj3q
-```
-
-## Architecture
-
-```text
-IMPORT TIME
-
-deps.dev ─┐
-          ├→ importer → CognoDB
-OSV.dev ──┘
-
-APPLICATION TIME
-
-Browser
-   ↓
-Next.js App Router server
-   ↓
-official neo4j-driver
-   ↓
-CognoDB
+```cypher
+MATCH (:ProjectScan {id: $scanId})-[impact:ROOT_DEPENDENCY]->(direct:InstalledPackage)
+RETURN direct,
+  impact.transitivePackages,
+  impact.vulnerablePackages,
+  impact.uniqueVulnerabilities,
+  impact.maxDepth
+ORDER BY impact.vulnerablePackages DESC, impact.uniqueVulnerabilities DESC,
+  impact.transitivePackages DESC
 ```
 
 ## Product routes
 
-- `/` — imported root packages, graph counts, and data provenance.
-- `/explorer?rootPackageId=…` — root summary, vulnerability exposure, dependency filtering, and ordered dependency paths.
-- `/vulnerabilities` — imported OSV advisories, affected package-version counts, and reachable roots.
-- `/api/dependency-path` — the single interactive API, validated with Zod and backed by a parameterized CognoDB traversal.
+- `/` — upload, drag-and-drop, or paste a `package-lock.json`.
+- `/scan/[scanId]` — scan summary, vulnerable packages, paths, direct-dependency impact, footprint, duplicates, and deletion.
+- `/api/scans` — streamed server-side scan processing.
+- `/api/scans/[scanId]/path` — validated, parameterized dependency-path lookup.
+- `/api/scans/[scanId]` — scan deletion.
 
 ## Setup
 
@@ -147,24 +119,25 @@ npm install
 cp .env.example .env.local
 ```
 
-Set the server-only credentials in `.env.local`:
+Configure server-only credentials:
 
 | Variable | Purpose |
 | --- | --- |
 | `COGNODB_URI` | CognoDB Bolt URI, normally beginning with `bolt+s://` |
 | `COGNODB_USERNAME` | Database username; defaults to `cognodb` |
 | `COGNODB_PASSWORD` | Database password |
+| `NEXT_PUBLIC_SITE_URL` | Public deployment origin used for social preview metadata |
 
-Import the public dataset and start the application:
+Seed the included npm v3 demo lockfile and start development:
 
 ```bash
-npm run import
+npm run seed
 npm run dev
 ```
 
-`npm run seed` is retained as an alias for the importer. Import replaces the modeled graph snapshot in the configured database, so use a dedicated assessment instance.
+The demo uses the real package chain `mkdirp@0.5.1 → minimist@0.0.8`, allowing OSV and multi-hop path verification. The fixture is generated representative lockfile data for packages published on the public npm registry; it contains no private project information.
 
-Verification commands:
+Validation:
 
 ```bash
 npm test
@@ -173,20 +146,33 @@ npm run lint
 npm run build
 ```
 
+Scans written before analysis version 2 are not served through legacy traversal queries. Backfill them idempotently from their stored package nodes and one-hop relationships:
+
+```bash
+npm run migrate:analysis
+# or migrate selected scans
+npm run migrate:analysis -- <scan-id> [scan-id...]
+```
+
+For deployment, use a Node.js-compatible host that allows outbound HTTPS access to OSV, outbound Bolt access to CognoDB, request streaming, and enough execution time for synchronous ingestion. Keep all CognoDB credentials in server environment variables.
+
+## Privacy and retention
+
+The original uploaded JSON is discarded after processing. Scan metadata and the normalized graph remain until the user chooses **Delete scan**. A production deployment should periodically delete scans older than its documented retention period.
+
 ## Screenshots
 
-| Imported packages | Package analysis |
+| Upload a lockfile | Dependency report |
 | --- | --- |
-| ![Imported root packages](docs/screenshots/home.png) | ![Package analysis and dependency path](docs/screenshots/explorer.png) |
+| ![Dependency Risk upload](docs/screenshots/home.png) | ![Dependency Risk report](docs/screenshots/vulnerabilities.png) |
 
-| Vulnerability index |
-| --- |
-| ![Known vulnerabilities](docs/screenshots/vulnerabilities.png) |
+![Explainable dependency and vulnerability path](docs/screenshots/explorer.png)
 
 ## Trade-offs
 
-- The implementation supports npm only.
-- Data is imported rather than continuously synchronized and is only as current as the last import.
-- Traversal depth is bounded at eight hops for predictable query cost.
-- Dependency results are capped at 250 rows in the browser.
-- A production system would schedule refresh jobs and add pagination, caching, query timeouts, and observability as dataset size required.
+- npm package-lock versions 2 and 3 only; no yarn, pnpm, Bun, or lockfile v1 support.
+- OSV covers publicly known vulnerabilities and is not a guarantee that a package is safe.
+- Ingestion is synchronous. Large enterprise lockfiles would benefit from a background job and durable progress state.
+- Scans are point-in-time reports and are not continuously monitored.
+- The only variable-length report traversal follows the derived acyclic `PATH_DEPENDS_ON` explanation edges and is bounded to 20 package levels.
+- Production operation would add scheduled retention cleanup, observability, rate controls, and pagination as volume required.

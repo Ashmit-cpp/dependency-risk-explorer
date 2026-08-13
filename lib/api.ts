@@ -1,10 +1,13 @@
 import { NextResponse } from "next/server";
 import { ZodError } from "zod";
-import { safeDatabaseMessage } from "./cognodb/client";
+import { DatabaseUnavailableError, safeDatabaseMessage } from "./cognodb/client";
 
 export function apiError(error: unknown): NextResponse {
   if (error instanceof ZodError) {
     return NextResponse.json({ error: "The request parameters are invalid." }, { status: 400 });
   }
-  return NextResponse.json({ error: safeDatabaseMessage(error) }, { status: 503 });
+  return NextResponse.json(
+    { error: safeDatabaseMessage(error) },
+    { status: error instanceof DatabaseUnavailableError ? 503 : 500 },
+  );
 }

@@ -1,179 +1,157 @@
 import type { Record as Neo4jRecord } from "neo4j-driver";
 import { executeRead, toNative } from "./client";
 import type {
-  DependencyListItem,
   DependencyPath,
-  ExposureItem,
-  GraphCounts,
-  PackageVersion,
-  RootPackage,
-  RootSummary,
+  DirectDependencyImpact,
+  DuplicatePackageGroup,
+  InstalledPackage,
+  ProjectScan,
+  ScanCounts,
+  ScanSummary,
   Vulnerability,
-  VulnerabilityIndexItem,
+  VulnerablePackageItem,
 } from "./types";
-import { DEPENDENCY_RESULT_LIMIT } from "../dependency-risk/config";
 
 function value<T>(record: Neo4jRecord, key: string): T {
   return toNative(record.get(key)) as T;
 }
 
-function packageFrom(record: Neo4jRecord, key: string): PackageVersion {
-  return value<PackageVersion>(record, key);
-}
-
-export async function getRootPackages(): Promise<RootPackage[]> {
+export async function getScanSummary(scanId: string): Promise<ScanSummary | null> {
   const result = await executeRead(`
-    MATCH (root:PackageVersion {isRoot: true})
-    RETURN root { .* } AS root
-    ORDER BY toLower(root.name), root.version
-  `);
-  return result.records.map((record) => packageFrom(record, "root"));
+    MATCH (scan:ProjectScan {id: $scanId})
+    OPTIONAL MATCH (scan)-[:HAS_PACKAGE]->(package:InstalledPackage)
+    OPTIONAL MATCH (package)-[:AFFECTED_BY]->(vulnerability:Vulnerability)
+    RETURN scan { .* } AS scan,
+      count(DISTINCT package) AS installedPackages,
+      count(DISTINCT CASE WHEN package.direct THEN package END) AS directDependencies,
+      count(DISTINCT CASE WHEN NOT package.direct THEN package END) AS transitiveDependencies,
+      count(DISTINCT CASE WHEN vulnerability IS NOT NULL THEN package END) AS vulnerablePackageInstances,
+      count(DISTINCT vulnerability) AS uniqueVulnerabilities,
+      count(DISTINCT CASE WHEN vulnerability.severity IN ['HIGH', 'CRITICAL'] THEN vulnerability END) AS highSeverityVulnerabilities
+  `, { scanId });
+  if (!result.records.length) return null;
+  const record = result.records[0];
+  return {
+    scan: value<ProjectScan>(record, "scan"),
+    installedPackages: Number(value(record, "installedPackages")),
+    directDependencies: Number(value(record, "directDependencies")),
+    transitiveDependencies: Number(value(record, "transitiveDependencies")),
+    vulnerablePackageInstances: Number(value(record, "vulnerablePackageInstances")),
+    uniqueVulnerabilities: Number(value(record, "uniqueVulnerabilities")),
+    highSeverityVulnerabilities: Number(value(record, "highSeverityVulnerabilities")),
+  };
 }
 
-export async function getRootPackageCards(): Promise<RootPackage[]> {
-  const roots = await getRootPackages();
-  return Promise.all(roots.map(async (root) => {
-    const summary = await getRootSummary(root.id);
-    return {
-      ...root,
-      dependencyCount: summary?.totalDependencies ?? 0,
-      vulnerabilityCount: summary?.reachableVulnerabilities ?? 0,
-    };
+export async function getVulnerablePackages(scanId: string): Promise<VulnerablePackageItem[]> {
+  const result = await executeRead(`
+    MATCH (scan:ProjectScan {id: $scanId})-[:HAS_PACKAGE]->(package:InstalledPackage)
+    MATCH (package)-[:AFFECTED_BY]->(vulnerability:Vulnerability)
+    RETURN package { .* } AS package, vulnerability { .* } AS vulnerability, package.depth AS depth
+    ORDER BY CASE vulnerability.severity WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 WHEN 'MODERATE' THEN 2 WHEN 'LOW' THEN 3 ELSE 4 END,
+      depth, toLower(package.name), vulnerability.id
+  `, { scanId });
+  return result.records.map((record) => ({
+    package: value<InstalledPackage>(record, "package"),
+    vulnerability: value<Vulnerability>(record, "vulnerability"),
+    depth: Number(value(record, "depth")),
   }));
 }
 
-export async function getRootSummary(rootPackageId: string): Promise<RootSummary | null> {
-  const rootResult = await executeRead(`
-    MATCH (root:PackageVersion {id: $rootPackageId, isRoot: true})
-    RETURN root { .* } AS root
-  `, { rootPackageId });
-  if (!rootResult.records.length) return null;
-
-  const [dependencyResult, exposures] = await Promise.all([
-    executeRead(`
-      MATCH (root:PackageVersion {id: $rootPackageId, isRoot: true})
-      MATCH path=(root)-[:DEPENDS_ON*1..8]->(dependency:PackageVersion)
-      WITH dependency, min(length(path)) AS depth
-      RETURN count(dependency) AS total,
-        sum(CASE WHEN depth = 1 THEN 1 ELSE 0 END) AS direct
-    `, { rootPackageId }),
-    getVulnerabilityExposure(rootPackageId),
-  ]);
-
-  const dependencyRecord = dependencyResult.records[0];
-  const totalDependencies = Number(value(dependencyRecord, "total"));
-  const directDependencies = Number(value(dependencyRecord, "direct"));
-  return {
-    root: packageFrom(rootResult.records[0], "root"),
-    totalDependencies,
-    directDependencies,
-    transitiveDependencies: totalDependencies - directDependencies,
-    vulnerablePackages: new Set(exposures.map((item) => item.affectedPackage.id)).size,
-    reachableVulnerabilities: new Set(exposures.map((item) => item.vulnerability.id)).size,
-  };
+export async function getDirectDependencyImpact(scanId: string): Promise<DirectDependencyImpact[]> {
+  const result = await executeRead(`
+    MATCH (:ProjectScan {id: $scanId})-[impact:ROOT_DEPENDENCY]->(direct:InstalledPackage)
+    RETURN direct { .* } AS package,
+      impact.transitivePackages AS transitivePackages,
+      impact.vulnerablePackages AS vulnerablePackages,
+      impact.uniqueVulnerabilities AS uniqueVulnerabilities,
+      impact.maxDepth AS maxDepth
+    ORDER BY impact.vulnerablePackages DESC, impact.uniqueVulnerabilities DESC,
+      impact.transitivePackages DESC, toLower(direct.name)
+  `, { scanId });
+  return result.records.map((record) => ({
+    package: value<InstalledPackage>(record, "package"),
+    transitivePackages: Number(value(record, "transitivePackages")),
+    vulnerablePackages: Number(value(record, "vulnerablePackages")),
+    uniqueVulnerabilities: Number(value(record, "uniqueVulnerabilities")),
+    maxDepth: Number(value(record, "maxDepth")),
+  }));
 }
 
-export async function getDependencies(
-  rootPackageId: string,
-  limit = DEPENDENCY_RESULT_LIMIT,
-): Promise<DependencyListItem[]> {
+export async function getDuplicatePackages(scanId: string): Promise<DuplicatePackageGroup[]> {
   const result = await executeRead(`
-    MATCH (root:PackageVersion {id: $rootPackageId, isRoot: true})
-    MATCH path=(root)-[:DEPENDS_ON*1..8]->(dependency:PackageVersion)
-    WITH dependency, min(length(path)) AS depth
-    OPTIONAL MATCH (dependency)-[:AFFECTED_BY]->(vulnerability:Vulnerability)
-    RETURN dependency { .* } AS dependency, depth,
-      count(DISTINCT vulnerability) AS vulnerabilityCount
-    ORDER BY depth, toLower(dependency.name), dependency.version
-    LIMIT $limit
-  `, { rootPackageId, limit });
-  return result.records.map((record) => {
-    const depth = Number(value(record, "depth"));
-    return {
-      ...packageFrom(record, "dependency"),
-      depth,
-      direct: depth === 1,
-      vulnerabilityCount: Number(value(record, "vulnerabilityCount")),
-    };
-  });
-}
-
-export async function getVulnerabilityExposure(rootPackageId: string): Promise<ExposureItem[]> {
-  const result = await executeRead(`
-    MATCH (root:PackageVersion {id: $rootPackageId, isRoot: true})
-    MATCH (root)-[:AFFECTED_BY]->(vulnerability:Vulnerability)
-    RETURN vulnerability { .* } AS vulnerability, root { .* } AS affectedPackage, 0 AS depth
-    UNION ALL
-    MATCH (root:PackageVersion {id: $rootPackageId, isRoot: true})
-    MATCH path=(root)-[:DEPENDS_ON*1..8]->(dependency:PackageVersion),
-      (dependency)-[:AFFECTED_BY]->(vulnerability:Vulnerability)
-    WITH vulnerability, dependency, min(length(path)) AS depth
-    RETURN vulnerability { .* } AS vulnerability, dependency { .* } AS affectedPackage, depth
-  `, { rootPackageId });
-  const unique = new Map<string, ExposureItem>();
-  for (const record of result.records) {
-    const item = {
-      vulnerability: value<Vulnerability>(record, "vulnerability"),
-      affectedPackage: packageFrom(record, "affectedPackage"),
-      depth: Number(value(record, "depth")),
-    };
-    unique.set(`${item.vulnerability.id}\u0000${item.affectedPackage.id}`, item);
-  }
-  return [...unique.values()].sort((a, b) => a.depth - b.depth || a.vulnerability.id.localeCompare(b.vulnerability.id));
+    MATCH (:ProjectScan {id: $scanId})-[:HAS_PACKAGE]->(package:InstalledPackage)
+    WITH package.name AS name, collect(DISTINCT package.version) AS versions, count(package) AS instances
+    WHERE size(versions) > 1
+    RETURN name, versions, instances
+    ORDER BY instances DESC, toLower(name)
+  `, { scanId });
+  return result.records.map((record) => ({
+    name: value<string>(record, "name"),
+    versions: value<string[]>(record, "versions").sort(),
+    instances: Number(value(record, "instances")),
+  }));
 }
 
 export async function getDependencyPath(
-  rootPackageId: string,
+  scanId: string,
   targetPackageId: string,
+  vulnerabilityId?: string,
 ): Promise<DependencyPath | null> {
   const result = await executeRead(`
-    MATCH path=(root:PackageVersion {id: $rootPackageId, isRoot: true})-[:DEPENDS_ON*1..8]->(target:PackageVersion {id: $targetPackageId})
-    WITH path ORDER BY length(path) ASC LIMIT 1
-    RETURN [node IN nodes(path) | node { .* }] AS packages,
-      [relationship IN relationships(path) | relationship.requirement] AS requirements
-  `, { rootPackageId, targetPackageId });
+    MATCH path=(scan:ProjectScan {id: $scanId})-[rootRelationship:ROOT_DEPENDENCY]->(direct:InstalledPackage)-[:PATH_DEPENDS_ON*0..19]->(target:InstalledPackage {id: $targetPackageId, scanId: $scanId})
+    WITH scan, path, rootRelationship, target
+    ORDER BY length(path) ASC
+    LIMIT 1
+    RETURN scan.projectName AS projectName,
+      [node IN nodes(path) | node { .* }] AS packages,
+      rootRelationship.type AS rootType,
+      [relationship IN relationships(path) | relationship { .requirement, .type }] AS relationships
+  `, { scanId, targetPackageId });
   if (!result.records.length) return null;
-  const packages = value<PackageVersion[]>(result.records[0], "packages");
-  const requirements = value<string[]>(result.records[0], "requirements");
+  const record = result.records[0];
+  const packages = value<InstalledPackage[]>(record, "packages");
+  const relationships = value<Array<{ requirement?: string; type?: string }>>(record, "relationships");
+  const rootType = value<string>(record, "rootType");
+  let vulnerability: Vulnerability | undefined;
+  if (vulnerabilityId) {
+    const vulnerabilityResult = await executeRead(`
+      MATCH (:ProjectScan {id: $scanId})-[:HAS_PACKAGE]->(target:InstalledPackage {id: $targetPackageId, scanId: $scanId})
+      MATCH (target)-[:AFFECTED_BY]->(vulnerability:Vulnerability)
+      WHERE vulnerability.id = $vulnerabilityId
+      RETURN vulnerability { .* } AS vulnerability
+      LIMIT 1
+    `, { scanId, targetPackageId, vulnerabilityId });
+    if (vulnerabilityResult.records.length) vulnerability = value<Vulnerability>(vulnerabilityResult.records[0], "vulnerability");
+  }
   return {
+    projectName: value<string>(record, "projectName"),
     steps: packages.map((pkg, index) => ({
       ...pkg,
-      ...(index > 0 ? { requirement: requirements[index - 1] ?? "" } : {}),
+      requirement: index === 0 ? undefined : relationships[index - 1]?.requirement,
+      relationshipType: (index === 0 ? rootType : relationships[index - 1]?.type) as never,
     })),
+    ...(vulnerability ? { vulnerability } : {}),
   };
 }
 
-export async function getVulnerabilityIndex(): Promise<VulnerabilityIndexItem[]> {
-  const [vulnerabilityResult, roots] = await Promise.all([
-    executeRead(`
-      MATCH (packageVersion:PackageVersion)-[:AFFECTED_BY]->(vulnerability:Vulnerability)
-      RETURN vulnerability { .* } AS vulnerability,
-        count(DISTINCT packageVersion) AS affectedPackages
-      ORDER BY vulnerability.id
-    `),
-    getRootPackages(),
-  ]);
-  const exposures = await Promise.all(roots.map(async (root) => ({ root, items: await getVulnerabilityExposure(root.id) })));
-  return vulnerabilityResult.records.map((record) => {
-    const vulnerability = value<Vulnerability>(record, "vulnerability");
-    const reachableRoots = exposures
-      .filter(({ items }) => items.some((item) => item.vulnerability.id === vulnerability.id))
-      .map(({ root }) => ({ id: root.id, name: root.name, version: root.version }));
-    return {
-      ...vulnerability,
-      affectedPackages: Number(value(record, "affectedPackages")),
-      reachableRoots,
-    };
-  }).sort((a, b) => b.reachableRoots.length - a.reachableRoots.length || a.id.localeCompare(b.id));
-}
-
-export async function getGraphCounts(): Promise<GraphCounts> {
-  const results = await Promise.all([
-    executeRead("MATCH (node:PackageVersion) RETURN count(node) AS count"),
-    executeRead("MATCH (node:Vulnerability) RETURN count(node) AS count"),
-    executeRead("MATCH ()-[relationship:DEPENDS_ON]->() RETURN count(relationship) AS count"),
-    executeRead("MATCH ()-[relationship:AFFECTED_BY]->() RETURN count(relationship) AS count"),
-  ]);
-  const count = (index: number) => Number(value(results[index].records[0], "count"));
-  return { packageVersions: count(0), vulnerabilities: count(1), dependsOn: count(2), affectedBy: count(3) };
+export async function getScanCounts(scanId: string): Promise<ScanCounts> {
+  const result = await executeRead(`
+    MATCH (scan:ProjectScan {id: $scanId})-[:HAS_PACKAGE]->(package:InstalledPackage)
+    OPTIONAL MATCH (package)-[dependency:DEPENDS_ON]->(:InstalledPackage)
+    OPTIONAL MATCH (package)-[:AFFECTED_BY]->(vulnerability:Vulnerability)
+    RETURN count(DISTINCT package) AS installedPackages,
+      count(DISTINCT dependency) AS dependencyEdges,
+      count(DISTINCT package.name + '\\u0000' + package.version) AS uniquePackageVersions,
+      count(DISTINCT vulnerability) AS vulnerabilities,
+      count(DISTINCT CASE WHEN vulnerability IS NOT NULL THEN package END) AS affectedPackageInstances
+  `, { scanId });
+  if (!result.records.length) return { installedPackages: 0, dependencyEdges: 0, uniquePackageVersions: 0, vulnerabilities: 0, affectedPackageInstances: 0 };
+  const record = result.records[0];
+  return {
+    installedPackages: Number(value(record, "installedPackages")),
+    dependencyEdges: Number(value(record, "dependencyEdges")),
+    uniquePackageVersions: Number(value(record, "uniquePackageVersions")),
+    vulnerabilities: Number(value(record, "vulnerabilities")),
+    affectedPackageInstances: Number(value(record, "affectedPackageInstances")),
+  };
 }
