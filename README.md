@@ -2,6 +2,10 @@
 
 Dependency Risk turns an npm `package-lock.json` into an explainable dependency-risk report. A user supplies the exact installed tree; the application reconstructs npm's installed package relationships, checks exact versions against [OSV.dev](https://osv.dev), writes an isolated graph to CognoDB, and uses bounded graph traversals to explain where vulnerable packages came from.
 
+## Live demo
+
+[Open Dependency Risk](https://dependency-risk-explorer-six.vercel.app/)
+
 ## Why package-lock.json?
 
 `package.json` describes direct dependency intent and version ranges. It does not tell us which versions npm actually installed, where duplicated versions live, or which packages were hoisted. npm lockfile versions 2 and 3 expose this information through the `packages` object, making instance-level analysis possible.
@@ -41,7 +45,11 @@ graph LR
 - `DEPENDS_ON` preserves the complete graph and stores the declared requirement and dependency kind. `ROOT_DEPENDENCY` stores production, development, or optional classification plus calculated reachability, vulnerability, and maximum-depth metrics.
 - `PATH_DEPENDS_ON` stores one deterministic shortest-parent edge per package. These edges form an acyclic explanation tree and are used only for a selected package's “Why is this package here?” path.
 
-Metadata and report aggregates could live comfortably in PostgreSQL. CognoDB keeps the normalized dependency relationships natural to inspect and supports the bounded explanation path directly. Broad report analysis is deliberately performed in memory at ingestion rather than repeatedly traversing the database; this improves predictability while preserving the complete graph for future, explicitly scoped uses.
+## Why a graph database?
+
+Dependency provenance is fundamentally about connections: one installed package depends on another, the same package version can appear at multiple paths, and a vulnerability can be reachable through several direct dependencies. CognoDB represents those facts directly as typed relationships, so the application can return an ordered multi-hop answer to “Why is this package here?” without reconstructing a path from recursive joins.
+
+A relational database could store the report aggregates, but recursive dependency-path queries and instance-level provenance would require recursive CTEs and more translation between the storage model and the domain. CognoDB keeps the normalized dependency graph natural to inspect while the upload-time analysis keeps routine report queries predictable. The complete graph remains available for deliberately bounded explanation traversals.
 
 ## Upload-time dependency analysis
 
@@ -114,6 +122,15 @@ ORDER BY impact.vulnerablePackages DESC, impact.uniqueVulnerabilities DESC,
 
 Requirements: Node.js 20.9 or later and a CognoDB instance reachable over Bolt.
 
+### Create a CognoDB Cloud instance
+
+1. Create an account at [console.cognodb.com/signup](https://console.cognodb.com/signup).
+2. Create a free `c0` instance and select a region near the application deployment.
+3. Copy the generated `bolt+s://` connection URI and the password for the `cognodb` user. The generated password is displayed only once, so store it securely.
+4. Add the connection values to `.env.local` for development and to the hosting provider's encrypted environment variables for deployment. Never commit the real values.
+
+### Install and run
+
 ```bash
 npm install
 cp .env.example .env.local
@@ -156,9 +173,21 @@ npm run migrate:analysis -- <scan-id> [scan-id...]
 
 For deployment, use a Node.js-compatible host that allows outbound HTTPS access to OSV, outbound Bolt access to CognoDB, request streaming, and enough execution time for synchronous ingestion. Keep all CognoDB credentials in server environment variables.
 
+The hosted deployment uses `NEXT_PUBLIC_SITE_URL=https://dependency-risk-explorer-six.vercel.app` for absolute social-preview metadata.
+
 ## Privacy and retention
 
 The original uploaded JSON is discarded after processing. Scan metadata and the normalized graph remain until the user chooses **Delete scan**. A production deployment should periodically delete scans older than its documented retention period.
+
+## Screenshots
+
+| Upload a lockfile | Streamed scan progress |
+| --- | --- |
+| ![Dependency Risk upload screen](docs/screenshots/home.png) | ![Dependency Risk scan progress](docs/screenshots/processing.png) |
+
+| Dependency-risk report | Multi-hop path explanation |
+| --- | --- |
+| ![Dependency Risk vulnerability report](docs/screenshots/vulnerabilities.png) | ![Dependency Risk package path explanation](docs/screenshots/explorer.png) |
 
 ## Trade-offs
 
